@@ -1664,7 +1664,48 @@ function matchDishPhrase(tokens, preferVegan){
   hits.sort((a,b)=>a.n-b.n || a.d.name.length-b.d.name.length);
   return {item:hits[0].d};
 }
-function applyLocalRequest(text){
+/* ---- How many items a meal gets: "2 snacks", "snack x2", "two lunches", "2 protein shakes", "dua snack" ----
+   Used by every generated day until the next request is analyzed (or the request has none). */
+let requestCounts = {}; // e.g. {Snack:2}
+const RC_WORDNUM = {one:1, two:2, three:3, four:4, satu:1, dua:2, tiga:3, empat:4, double:2, triple:3, dobel:2};
+const RC_SLOT = w => /^(?:snack|camilan)/.test(w) ? 'Snack' : /^(?:shake|smoothie)/.test(w) ? 'Shake' : /^lunch|^makan siang/.test(w) ? 'Lunch'
+  : /^dinner|^supper|^makan malam/.test(w) ? 'Dinner' : /^breakfast|^sarapan/.test(w) ? 'Breakfast' : null;
+function parseMealCounts(text){
+  const t = String(text||'').toLowerCase(), out = {};
+  const MEAL = '(snacks?|camilan|(?:protein\\s+)?(?:shakes?|smoothies?)|lunch(?:es)?|makan\\s+siang|dinners?|suppers?|makan\\s+malam|breakfasts?|sarapan)';
+  const NUM = '(\\d{1,2}|one|two|three|four|satu|dua|tiga|empat|double|triple|dobel)';
+  const val = n => RC_WORDNUM[n] || parseInt(n);
+  let m;
+  const before = new RegExp('\\b' + NUM + '\\s*(?:x|×|kali|pcs|items?\\s+of)?\\s*' + MEAL + '\\b', 'g');
+  while((m = before.exec(t))){ const sl = RC_SLOT(m[2].replace(/^protein\s+/,'')); if(sl) out[sl] = val(m[1]); }
+  const after = new RegExp('\\b' + MEAL + '\\s*(?:[:=]|x|×)?\\s*(\\d{1,2})(?!\\s*(?:[:.]\\d|am\\b|pm\\b|h\\b|jam|o\\s?clock|g\\b|gr\\b|kcal|%))\\s*(?:x|×|times|kali|items?|pcs|portions?|porsi)?', 'g');
+  while((m = after.exec(t))){ const sl = RC_SLOT(m[1].replace(/^protein\s+/,'')); if(sl && !(sl in out)) out[sl] = parseInt(m[2]); }
+  Object.keys(out).forEach(k=>{ if(!(out[k] >= 1)) delete out[k]; else out[k] = Math.min(4, out[k]); });
+  return out;
+}
+// Sentences of the request that changed nothing, so the nutritionist sees what still has to be set by hand.
+function unusedRequestParts(text, opts={}){
+  const parts = String(text||'').split(/[.;!?\n]+/).map(x=>x.trim()).filter(x=>x.replace(/[^a-z0-9]/gi,'').length >= 3);
+  return parts.filter(cl=>{
+    if(parsePfcFromText(cl)) return false;
+    if(!opts.structure && Object.keys(parseMealCounts(cl)).length) return false;
+    const r = parseLocalRequest(cl);
+    if(r.noSnack || r.noShake || r.shake || r.chips.length || r.avoid.length || r.diets.length || r.days || r.planType
+       || r.onlySlots || r.dropSlots.length || r.dishes.length || r.ambiguous.length) return false;
+    const x = extractPlanRules(cl); if(x.rules) return false;
+    return true;
+  });
+}
+function unusedPartsHtml(list, structureActive){
+  if(!list || !list.length) return '';
+  return `<div class="warn soft" style="margin:10px 0 0;"><b>Not applied — I couldn't turn ${list.length>1?'these':'this'} into a setting:</b> `
+    + list.map(x=>`"${escapeHtml(x)}"`).join(', ')
+    + (structureActive
+      ? `<br>This request is written meal by meal, so put item counts on the meal's own line (e.g. "Snack: 2 snacks"). For anything else use the boxes above, or write it like "no juice", "avoid bacon", "14 days", "P 180g".</div>`
+      : `<br>Set ${list.length>1?'them':'it'} with the boxes above, or write it the way the app understands, e.g. "2 snacks", "no juice", "avoid bacon", "14 days", "P 180g", or meal by meal ("Snack: 2 snacks").</div>`);
+}
+
+function applyLocalRequest(text, opts={}){
   const did = [];
   const pfc = parsePfcFromText(text);
   if(applyPfcToForm(pfc)) did.push('PFC target: ' + [pfc.p?`P ${pfc.p}g`:null, pfc.f?`F ${pfc.f}g`:null, pfc.c?`C ${pfc.c}g`:null].filter(Boolean).join(' / '));
@@ -1681,6 +1722,14 @@ function applyLocalRequest(text){
     if(code && [...sel.options].some(o=>o.value===code)){ sel.value = code; document.getElementById('includeSnack').checked = false; did.push('Meals: ' + [...want].map(w=>w[0].toUpperCase()+w.slice(1)).join(' + ')); }
   }
   if(r.noSnack){ if(sel.value==='BLSD') sel.value='BLD'; document.getElementById('includeSnack').checked = false; did.push('No snack'); }
+  // "2 snacks", "2 lunches", "2 protein shakes": exact number of items in that meal, every day
+  if(!opts.structure){
+    const counts = parseMealCounts(text);
+    if(counts.Snack && !r.noSnack){ if(sel.value!=='BLSD'){ sel.value='BLSD'; sel.dispatchEvent(new Event('change')); } document.getElementById('includeSnack').checked = true; }
+    if(counts.Shake){ document.getElementById('includeShake').checked = true; }
+    const LABEL = {Breakfast:'breakfast dish', Lunch:'lunch dish', Snack:'snack', Dinner:'dinner main dish', Shake:'protein shake'};
+    Object.entries(counts).forEach(([k,v])=>{ requestCounts[k] = v; did.push(`${v} ${LABEL[k]}${v>1?(k==='Lunch'||k==='Breakfast'?'es':'s'):''} per day`); });
+  }
   if(r.noShake){ document.getElementById('includeShake').checked = false; did.push('No protein shake'); }
   else if(r.shake){ document.getElementById('includeShake').checked = true; did.push('Protein shake included'); }
   r.chips.forEach(name=>{
@@ -2260,9 +2309,11 @@ document.getElementById('analyzeRequestBtn').onclick = async ()=>{
   const ruled = extractPlanRules(split.rest);   // "no fish for breakfast, except …", "no same menu in a week"
   planRules = ruled.rules;
   // P/F/C typed in the notes is read locally and applied straight away.
-  const local = ruled.rest.replace(/[\s.;,]/g,'') ? applyLocalRequest(ruled.rest) : { did:[], pfc:null, ambiguous:[] };
+  requestCounts = {}; // counts from an earlier request stop applying once a new request is analyzed
+  const local = ruled.rest.replace(/[\s.;,]/g,'') ? applyLocalRequest(ruled.rest, {structure: !!split.structure}) : { did:[], pfc:null, ambiguous:[] };
   const structureHtml = mealStructureHtml(split.structure, planRules);
-  const showLocal = ()=> structureHtml + (local.did.length ? localAppliedHtml(local.did, local.ambiguous) : '');
+  const unusedHtml = unusedPartsHtml(unusedRequestParts(ruled.rest, {structure: !!split.structure}), !!split.structure);
+  const showLocal = ()=> structureHtml + (local.did.length ? localAppliedHtml(local.did, local.ambiguous) : '') + unusedHtml;
   // Whatever the request says, it is kept as a note under the plan title (printed with the plan).
   if(text) lastSpecialRequest = { summary: text.length>600 ? text.slice(0,600)+'…' : text };
   const localPfc = local.pfc;
@@ -2468,13 +2519,13 @@ function buildVariableCandidate(pools, needs, taken){
   const addManyUnique = (arr, count, slot) => {
     for(let n=0;n<count;n++) if(!addUnique(arr,slot)) break;
   };
-  if(needs.breakfastMain) addUnique(pools.breakfast,'Breakfast');
+  if(needs.breakfastMain) addManyUnique(pools.breakfast,+needs.breakfastMain,'Breakfast');
   if(needs.breakfastExtraCount>0) addManyUnique(pools.side,needs.breakfastExtraCount,'Breakfast');
-  if(needs.shake) addUnique(pools.shake,'Breakfast');
+  if(needs.shake) addManyUnique(pools.shake,+needs.shake,'Breakfast');
   if(needs.lunchCount>0) addManyUnique(pools.lunch,needs.lunchCount,'Lunch');
   if(needs.lunchExtraCount>0) addManyUnique(pools.side,needs.lunchExtraCount,'Lunch');
-  if(needs.snack) addUnique(pools.snack,'Snack');
-  if(needs.main) addUnique(pools.main,'Dinner');
+  if(needs.snack) addManyUnique(pools.snack,+needs.snack,'Snack');
+  if(needs.main) addManyUnique(pools.main,+needs.main,'Dinner');
   if(needs.dinnerExtraCount>0) addManyUnique(pools.side,needs.dinnerExtraCount,'Dinner');
   if(needs.drink) addUnique(pools.drink,'Dinner');
   return items;
@@ -2495,19 +2546,21 @@ function computeNeeds(forced, includeShake, mealSlots){
   const useDinner = active.has('Dinner');
   const useNamedBreakfast = hasB || Math.random() < 0.7;
   const breakfastExtraCount = !useBreakfast ? 0 : (useNamedBreakfast ? (Math.random()<0.35 ? 1 : 0) : (2 + Math.floor(Math.random()*2)));
-  const desiredLunch = (Math.random()<0.55?2:1);
+  const RC = (typeof requestCounts !== 'undefined' && requestCounts) || {};
+  const desiredLunch = RC.Lunch || (Math.random()<0.55?2:1);
   const lunchNeed = useLunch ? Math.max(0, desiredLunch - lunchForcedCount) : 0;
   const lunchExtraCount = useLunch ? Math.floor(Math.random()*3) : 0;
   const desiredSide = 1 + Math.floor(Math.random()*3);
   const dinnerExtraCount = useDinner ? Math.max(0, desiredSide - sideForcedCount) : 0;
+  const forcedOf = role=> forced.filter(i=>i.role===role).length;
   return {
-    breakfastMain: useBreakfast && !hasB && useNamedBreakfast,
-    breakfastExtraCount,
-    shake: useBreakfast && includeShake && !hasSH,
+    breakfastMain: !useBreakfast ? 0 : RC.Breakfast ? Math.max(0, RC.Breakfast - forcedOf('B')) : (!hasB && useNamedBreakfast ? 1 : 0),
+    breakfastExtraCount: RC.Breakfast ? Math.min(breakfastExtraCount, 1) : breakfastExtraCount,
+    shake: !(useBreakfast && includeShake) ? 0 : RC.Shake ? Math.max(0, RC.Shake - forcedOf('SH')) : (!hasSH ? 1 : 0),
     lunchCount: lunchNeed,
     lunchExtraCount,
-    snack: useSnack && !hasSN,
-    main: useDinner && !hasM,
+    snack: !useSnack ? 0 : RC.Snack ? Math.max(0, RC.Snack - forcedOf('SN')) : (!hasSN ? 1 : 0),
+    main: !useDinner ? 0 : RC.Dinner ? Math.max(0, RC.Dinner - forcedOf('M')) : (!hasM ? 1 : 0),
     dinnerExtraCount,
     drink: useDinner && !hasDR
   };
